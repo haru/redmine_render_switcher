@@ -308,7 +308,9 @@ class RedmineRenderSwitcherDetectorTest < ActiveSupport::TestCase
     { id: "D-14", text: TEXTILE_WITH_MARKDOWN_IN_PRE, format: "textile", reason: :score },
     { id: "D-14b", text: MARKDOWN_WITH_TEXTILE_IN_FENCE, format: "common_mark", reason: :score },
     { id: "D-15", text: NARROW_MARGIN, format: nil, reason: :below_threshold },
-    { id: "D-16", text: MIXED_AND_CLOSE, format: nil, reason: :below_threshold },
+    # Detector VERSION 9: the Textile link weighs 5, so h2. + link (10) now beats
+    # ## + [link]() (8) by the threshold. Before, 9:8 left it undecided.
+    { id: "D-16", text: MIXED_AND_CLOSE, format: "textile", reason: :score },
     { id: "D-17", text: MARKDOWN_WITH_MENTIONS, format: "common_mark", reason: :score },
     { id: "D-18", text: MARKDOWN_WITH_EMAILS, format: "common_mark", reason: :score },
     { id: "D-19", text: TEXTILE_INLINE_CODE_WITH_SPACES, format: "textile", reason: :score },
@@ -980,15 +982,15 @@ class RedmineRenderSwitcherDetectorTest < ActiveSupport::TestCase
       end
     end
 
-    should "decide a lone pasted image, with LF or CRLF, as Textile 3:0 (C-1-1, C-1-2)" do
-      assert_equal [ 3, 0, "textile", :score ],
+    should "decide a lone pasted image, with LF or CRLF, as Textile 5:0 (C-1-1, C-1-2)" do
+      assert_equal [ 5, 0, "textile", :score ],
                    verdict("!{width: 794px}.clipboard-202512151503-abcde.png!\n")
-      assert_equal [ 3, 0, "textile", :score ],
+      assert_equal [ 5, 0, "textile", :score ],
                    verdict("Some description.\r\n\r\n!{width: 794px}.clipboard-202512151503-abcde.png!\r\n")
     end
 
     should "count each styled image on one line (C-1-3)" do
-      assert_equal [ 6, 0 ], scores("!{width: 794px}.a.png! and !{width: 10px}.b.png!\n")
+      assert_equal [ 10, 0 ], scores("!{width: 794px}.a.png! and !{width: 10px}.b.png!\n")
     end
 
     should "add no Textile points for text Textile leaves alone (C-2)" do
@@ -1006,9 +1008,12 @@ class RedmineRenderSwitcherDetectorTest < ActiveSupport::TestCase
       paste = "!{width: 794px}.a.png!"
       dash_list = "- one\n- two\n"
       {
-        "#{paste}\n\n#{dash_list}" => [ 3, 3, nil, :below_threshold ],
-        "#{paste}\n\n[l](https://ex.com/)\n" => [ 3, 4, nil, :below_threshold ],
-        "#{paste} and #{paste}\n\n#{dash_list}" => [ 6, 3, "textile", :score ],
+        # Detector VERSION 9: an image (5) now outweighs a dash list (3), the
+        # commonest tie in old Textile texts; against a Markdown link (4) it
+        # still falls short of the threshold.
+        "#{paste}\n\n#{dash_list}" => [ 5, 3, "textile", :score ],
+        "#{paste}\n\n[l](https://ex.com/)\n" => [ 5, 4, nil, :below_threshold ],
+        "#{paste} and #{paste}\n\n#{dash_list}" => [ 10, 3, "textile", :score ],
         "Intro.\n\n```\n#{paste}\n```\n" => [ 0, 10, "common_mark", :score ],
         "Intro.\n\n<pre>\n#{paste}\n</pre>\n" => [ 0, 0, nil, :no_signal ],
         "Intro.\n\n    #{paste}\n\nEnd.\n" => [ 0, 0, nil, :no_signal ],
@@ -1018,8 +1023,8 @@ class RedmineRenderSwitcherDetectorTest < ActiveSupport::TestCase
       end
     end
 
-    should "leave a Markdown image followed by an exclamation mark at 3:4, below the threshold" do
-      assert_equal [ 3, 4, nil, :below_threshold ], verdict("![a.png](a.png)!\n")
+    should "leave a Markdown image followed by an exclamation mark at 5:4, below the threshold" do
+      assert_equal [ 5, 4, nil, :below_threshold ], verdict("![a.png](a.png)!\n")
     end
   end
 
@@ -1059,7 +1064,7 @@ class RedmineRenderSwitcherDetectorTest < ActiveSupport::TestCase
       COLOR_SPAN_NOT_NOTATION.each do |text|
         assert_equal 0, scores(text).first, text
       end
-      assert_equal 4, scores(COLOR_SPAN_IN_LINK).first, COLOR_SPAN_IN_LINK
+      assert_equal 5, scores(COLOR_SPAN_IN_LINK).first, COLOR_SPAN_IN_LINK
       assert_not textile_html(COLOR_SPAN_IN_LINK).match?(COLORED_SPAN_HTML)
       assert_not RedmineRenderSwitcher::Detector::TEXTILE_COLOR_SPAN.match?(COLOR_SPAN_IN_LINK)
     end
@@ -1224,6 +1229,204 @@ class RedmineRenderSwitcherDetectorTest < ActiveSupport::TestCase
     # value must never be lowered.
     should "be at least 8 so that HTML cached before the color span rule is not reused" do
       assert_operator RedmineRenderSwitcher::Detector::VERSION, :>=, 8
+    end
+
+    should "be at least 9 so that HTML cached before the tie-breaking rules is not reused" do
+      assert_operator RedmineRenderSwitcher::Detector::VERSION, :>=, 9
+    end
+  end
+
+  # Detector VERSION 9: the rules that settle the ties old Textile texts fall into
+  # on a site whose format is Markdown. Each one is pinned against what the two
+  # formatters really render, like the patterns above.
+  context "RedmineRenderSwitcher::Detector tie-breaking rules (VERSION 9)" do
+    should "decide an image or a Textile link beside a dash list as Textile" do
+      list = "- one\n- two\n"
+      assert_equal [ 5, 3, "textile", :score ], verdict("!a.png!\n\n#{list}")
+      assert_equal [ 5, 3, "textile", :score ], verdict("See \"docs\":https://ex.com/ here.\n\n#{list}")
+    end
+
+    should "count a heading with block attributes, which Textile renders and Markdown does not" do
+      [ "h1=. Centred\n", "h2(note). Classed\n", "h3{color:red}. Styled\n", "h2<. Left\n" ].each do |text|
+        assert_equal [ 5, 0, "textile", :score ], verdict(text), text
+        assert_match(/<h[1-3]/, textile_html(text), text)
+        assert_no_match(/<h[1-3]/, common_mark_html(text), text)
+      end
+    end
+
+    should "not count a plain heading twice" do
+      assert_equal [ 5, 0 ], scores("h2. Plain\n")
+    end
+
+    # The quoted heading weighs 2, enough to decide a text on its own,
+    # but not enough to pull a Markdown reply that quotes it into Textile.
+    should "count a Textile heading quoted with >, which Textile renders inside a blockquote" do
+      text = "Someone wrote:\n> h2. Quoted\n> text\n"
+      assert_equal [ 2, 0, "textile", :score ], verdict(text)
+      assert_match(%r{<blockquote>.*<h2}m, textile_html(text))
+      assert_no_match(/<h2/, common_mark_html(text))
+    end
+
+    should "count each <pre> block that holds a tag other than <code>" do
+      xml = "<pre><code class=\"xml\">\n<a:B c=\"1\">\n  <a:D/>\n</a:B>\n</code></pre>\n"
+      assert_equal [ 5, 0, "textile", :score ], verdict(xml)
+      assert_equal [ 10, 0 ], scores("#{xml}\n#{xml}")
+      assert_equal [ 5, 0 ], scores("<pre><Request id=\"1\"/></pre>\n")
+    end
+
+    should "not count a <pre> block holding plain text or only <code>" do
+      assert_equal [ 0, 0 ], scores("<pre>\nplain text\n</pre>\n")
+      assert_equal [ 0, 0 ], scores("<pre><code>\nx = 1 < 2\n</code></pre>\n")
+    end
+
+    should "count markup in an unclosed <pre>, which runs to the end of the text" do
+      assert_equal [ 5, 0 ], scores("<pre>\n<a:B/>\n")
+    end
+
+    should "not count XML inside a fenced block, which Markdown shows as written" do
+      assert_equal [ 0, 10, "common_mark", :score ], verdict("```\n<a:B/>\n```\n")
+    end
+
+    should "score prose after </pre> on the line that closes a block" do
+      text = "<pre>\nx\n</pre>Updated \"Test\":https://ex.com/\n"
+      assert_equal [ 5, 0, "textile", :score ], verdict(text)
+    end
+
+    should "keep the masked copy the same number of lines as the text" do
+      text = "<pre>\nx\n</pre>tail\nnext"
+      masked, = RedmineRenderSwitcher::Detector.send(:mask_code_blocks, text)
+      assert_equal text.lines.size, masked.lines.size
+    end
+  end
+
+  # Detector VERSION 9: a link on a table row keeps the weight of 4 a link had before.
+  context "RedmineRenderSwitcher::Detector table-row links (VERSION 9)" do
+    should "weigh a link on a Textile table row 4 and a link elsewhere 5" do
+      assert_equal [ 4 + 4, 0 ], scores("| Name | \"docs\":https://ex.com/ |\n| a | b |\n")
+      assert_equal [ 5, 0 ], scores("See \"docs\":https://ex.com/ now.\n")
+    end
+
+    should "leave a Textile link table followed by a Markdown body to the site format" do
+      header = (1..4).map { |i| "| Key#{i}: | \"v#{i}\":https://ex.com/#{i} |\n" }.join
+      body = "\ntext\n\n```\nlog\n```\n\nmore\n\n```\ncode\n```\n"
+      assert_equal [ 20, 20, nil, :below_threshold ], verdict(header + body)
+    end
+
+    should "discount each link on a table row, and nothing that was not counted" do
+      # two links separated by a space: both discounted
+      assert_equal [ 4 + 4 + 4, 0 ], scores("| \"a\":https://x.com/ \"b\":https://y.com/ |\n| c | d |\n")
+      # glued links are one match for the pattern, so one discount
+      assert_equal [ 4 + 4, 0 ], scores("|\"a\":https://x.com/|\"b\":https://y.com/|\n| c | d |\n")
+      # CRLF and a last line without a newline
+      assert_equal [ 4 + 4, 0 ], scores("| \"a\":https://x.com/ | b |\r\n| c | d |")
+      # a Markdown table row: the Textile link is discounted too
+      assert_equal [ 4, 5 ], scores("| \"a\":https://x.com/ | b |\n|---|---|\n")
+      # table rows inside a fence are masked: nothing counted, nothing discounted
+      assert_equal [ 0, 10 ], scores("```\n| \"a\":https://x.com/ | b |\n| c | d |\n```\n")
+    end
+
+    should "never weigh a table-row link above an ordinary link" do
+      d = RedmineRenderSwitcher::Detector
+      assert_operator d::TEXTILE_PATTERNS.fetch(d::TEXTILE_LINK), :>=, d::TABLE_ROW_LINK_WEIGHT
+    end
+
+    should "keep a link outside a table beside a dash list Textile, which the weight of 5 was raised for" do
+      assert_equal [ 5, 3, "textile", :score ], verdict("See \"docs\":https://ex.com/ here.\n\n- one\n- two\n")
+    end
+  end
+
+  # Detector VERSION 9: Markdown texts that the stronger Textile rules must not pull
+  # into Textile. Each stays where VERSION 8 left it.
+  context "RedmineRenderSwitcher::Detector Markdown texts kept as Markdown (VERSION 9)" do
+    should "not read the rest of the text as a <pre> block after a <pre> mentioned in a code span" do
+      # The code spans are now read as the Markdown evidence they are.
+      assert_equal [ 0, 6, "common_mark", :score ], verdict("Wrap it in a `<pre>` tag, not a `<div>`.\n")
+      assert_equal [ 0, 3, "common_mark", :score ], verdict("Use `<pre>` here.\n\nSee <https://ex.com>.\n")
+    end
+
+    should "still count a real <pre> block that follows a mention in a code span" do
+      assert_equal [ 5, 3 ], scores("Use `<pre>` here.\n\n<pre>\n<a:B/>\n</pre>\n")
+    end
+
+    should "not count a <pre> that opens an indented code block" do
+      # Scored as <pre> markup this block would be [5, 0], yet both formats show it as written.
+      assert_equal [ 0, 0, nil, :no_signal ], verdict("Intro.\n\n    <pre>\n    <a:B/>\n    </pre>\n")
+    end
+
+    should "count it once an unindented line ends the Markdown code block" do
+      assert_equal [ 5, 0 ], scores("Intro.\n\n    <pre>\n<a:B/>\n</pre>\n")
+    end
+
+    should "close a <pre> on its opening line even when </pre> sits in a code span" do
+      text = "<pre>Use `</pre>` to end\n\n- a\n- b\n"
+      assert_equal [ 0, 3 ], scores(text)
+    end
+
+    should "not read a list glued to </pre> as a list block" do
+      assert_equal [ 0, 0 ], scores("<pre>\nx\n</pre>- a\n- b\n")
+    end
+
+    should "not count JSON key-value pairs as Textile links" do
+      assert_equal [ 0, 3, "common_mark", :score ], verdict("Response was `{\"status\":\"error\"}`, see logs.\n")
+      assert_equal [ 0, 0, nil, :no_signal ], verdict("Got \"count\":5 and \"name\":\"x\" in the log.\n")
+    end
+
+    # The targets Redmine's Textile LINK_RE turns into a link (redcloth3.rb, 7.0):
+    # /path, scheme://, www. and mailto:. Nothing else is a link in Textile either.
+    should "count a Textile link exactly where Redmine's Textile renders one" do
+      [ "\"docs\":https://ex.com/", "\"mail\":mailto:a@ex.com", "\"page\":/projects/x",
+        "\"site\":www.ex.com", "\"ftp\":ftp://ex.com/f" ].each do |link|
+        assert_equal [ 5, 0 ], scores("See #{link} now.\n"), link
+      end
+      [ "\"here\":#top", "\"up\":../x", "\"x\":./y", "\"host\":localhost:8080", "\"x\":ex.com/y",
+        "\"Report\":attachment.pdf", "\"msg\":error: x" ].each do |text|
+        assert_equal [ 0, 0 ], scores("See #{text} now.\n"), text
+      end
+    end
+
+    # Pinned against what Redmine's own Textile renders, like the image and
+    # insertion rules: the link rule counts a link exactly where RedCloth makes one,
+    # apart from the leftover Redmine drops after matching (an unsafe scheme).
+    should "match the Textile link exactly where RedCloth renders a link" do
+      assert_matches_redcloth(RedmineRenderSwitcher::Detector::TEXTILE_LINK, "<a ",
+        counted: [ "See \"docs\":https://ex.com/ now.", "See \"p\":/ab now.", "See \"s\":www.ab now.",
+                   "Mail \"me\":mailto:a@ex.com now." ],
+        not_notation: [ "See \"p\":/a now.", "See \"p\":/-a now.", "See \"s\":www.-x now.",
+                        "Got \"count\":5 here.", "Got \"name\":\"x\" here.", "See \"h\":#top now." ],
+        missed: [],
+        residual: [ "See \"x\":javascript://foo now." ])
+    end
+
+    should "count two links glued without whitespace once, as RedCloth renders one" do
+      assert_equal [ 5, 0 ], scores("See \"a\":/b,\"c\":/dd now.\n")
+    end
+
+    should "not count an indented <pre> block closed by an unindented </pre>" do
+      assert_equal [ 0, 0 ], scores("Intro.\n\n    <pre>\n    <a:B/>\n</pre>\n")
+    end
+
+    should "accept only a Redmine language attribute in a quoted heading" do
+      assert_equal [ 2, 0 ], scores("> h2[de-at]. Title\n")
+      assert_equal [ 0, 0 ], scores("> h2[1]. x\n")
+    end
+
+    # Deliberate trade-off: a quoted Textile heading no longer outweighs one
+    # Markdown list block, also in a genuine Textile text.
+    should "leave a quoted heading beside a dash list to the site format" do
+      assert_equal [ 2, 3, nil, :below_threshold ], verdict("> h2. Plan\n> details\n\n- step one\n- step two\n")
+    end
+
+    should "let a Markdown reply that quotes a Textile heading stay Markdown" do
+      reply = "Answer:\n\n> h2. Old heading\n> text\n\n- one\n- two\n"
+      assert_equal [ 2, 3, nil, :below_threshold ], verdict(reply)
+    end
+
+    should "count a quoted heading with a language attribute like the unquoted one" do
+      assert_equal [ 2, 0 ], scores("> h2[de]. Title\n")
+    end
+
+    should "not read text glued to </pre> as the start of a line" do
+      assert_equal [ 0, 0, nil, :no_signal ], verdict("<pre>\nx\n</pre>h1. Title\n")
     end
   end
 end

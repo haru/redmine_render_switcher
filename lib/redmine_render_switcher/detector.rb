@@ -30,7 +30,7 @@ module RedmineRenderSwitcher
     # The configured threshold is *not* covered here, because it is a setting
     # rather than a change to this code; {CacheKey} puts its current value in the
     # key separately.
-    VERSION = 8
+    VERSION = 9
 
     # Redmine's name for the Textile format.
     TEXTILE = "textile"
@@ -189,6 +189,48 @@ module RedmineRenderSwitcher
       (?=$|\s|[[:punct:]])              # end of line, whitespace or punctuation after it
     /xi
 
+    # A Textile heading that carries block attributes before its period:
+    # alignment (+h1=.+, +h2<.+), a class or id (+h2(note).+), a style
+    # (+h3{color:red}.+) or a language (+h2[de].+).
+    #
+    # Textile renders it as a heading with those attributes; Markdown leaves the
+    # whole line as text. The plain +h1. + pattern in {TEXTILE_PATTERNS} does not
+    # match it, because the attributes sit between the level and the period. At
+    # least one attribute is required, so a line never matches both patterns.
+    HEADING_WITH_ATTRIBUTES = /^h[1-6](?:[<>=]|\([^)\n]*\)|\{[^}\n]*\}|\[[^\]\n]*\])+\.\s/
+
+    # A Textile heading inside a Markdown-style quote: +> h2. Title+.
+    #
+    # Redmine quotes a reply by prefixing each line with +>+, so a quoted Textile
+    # heading starts with it. Textile renders it as a heading inside a
+    # blockquote; Markdown shows +h2.+ as text inside the quote. Attributes are
+    # allowed, as in {HEADING_WITH_ATTRIBUTES}, but not required.
+    #
+    # It weighs less than a heading of the text's own ({QUOTED_TEXTILE_HEADING_WEIGHT}):
+    # a Markdown reply that quotes an old Textile comment carries the quoted
+    # heading too, and the reply's own Markdown must be able to outweigh it.
+    QUOTED_TEXTILE_HEADING = /^>[ \t>]*h[1-6](?:[<>=]|\([^)\n]*\)|\{[^}\n]*\}|\[[a-z_-]+\])*\.\s/
+
+    # Weight of {QUOTED_TEXTILE_HEADING}: enough to decide a text that has no
+    # other evidence (2 meets the default threshold), less than one Markdown list
+    # block, inline code span or link, so any of those in a Markdown reply keeps
+    # the reply out of Textile.
+    QUOTED_TEXTILE_HEADING_WEIGHT = 2
+
+    # A Textile link: +"text":url+, matching the targets Redmine's Textile
+    # +LINK_RE+ accepts (+redcloth3.rb+, Redmine 7.0): the target starts with +/+,
+    # +scheme://+, +www.+ or +mailto:+, followed by a letter, digit, +_+ or +/+ and
+    # at least one more character, and runs to the next whitespace. Anything else
+    # stays text in Textile too, so +"key":value+ pairs of JSON or of a log line,
+    # which are common in a developer's comment, are not counted. Known leftovers:
+    # Redmine also drops targets with an unsafe scheme and links inside a tag or
+    # inline code after matching; the pattern still counts those.
+    TEXTILE_LINK = %r{"[^"\n]+":(?:/|[a-zA-Z]+://|www\.|mailto:)[[:alnum:]_/]\S+}
+
+    # A Markdown inline code span, +`like this`+. A +<pre>+ inside one is a
+    # mention of the tag, not a block (see {.outside_code_spans}).
+    MARKDOWN_CODE_SPAN = /`[^`\n]+`/
+
     # Notation that only Textile gives meaning to, with its weight.
     #
     # A notation earns a place here only when one format renders it as markup and
@@ -215,10 +257,22 @@ module RedmineRenderSwitcher
     #   formats render alike, and a line of dashes alone does not say which it is.
     # * The plus-sign bullet and the +N) + numbered list, which only Markdown reads
     #   as lists but fall under the same rarity test as the inline notation above.
+    #
+    # The image and the link weigh 5 (a link on a table row 4, see
+    # {TABLE_ROW_LINK_WEIGHT}), so that one of them outweighs a block of
+    # Markdown list lines ({MARKDOWN_LIST_BLOCK_WEIGHT}, 3) by the default
+    # threshold of 2. A Textile image or link is the most visible difference
+    # between the formats: in one it is a picture or a link, in the other raw
+    # markup. A run of
+    # +- item+ lines, the commonest Markdown evidence in an old Textile text,
+    # looks almost the same either way. At 3 and 4 an image or a link only tied
+    # or trailed such a list by one point, and the text went to the site format.
     TEXTILE_PATTERNS = {
       /^h[1-6]\.\s/ => 5,
-      /"[^"\n]+":\S+/ => 4,
-      TEXTILE_IMAGE => 3,
+      HEADING_WITH_ATTRIBUTES => 5,
+      QUOTED_TEXTILE_HEADING => QUOTED_TEXTILE_HEADING_WEIGHT,
+      TEXTILE_LINK => 5,
+      TEXTILE_IMAGE => 5,
       /^bq\.\s/ => 4,
       TEXTILE_INLINE_CODE => 3,
       TEXTILE_INSERTION => 3,
@@ -259,6 +313,17 @@ module RedmineRenderSwitcher
 
     # The closing tag of an HTML preformatted block.
     PRE_CLOSE = %r{</pre>}i
+
+    # The start of an HTML or XML tag other than +<code>+ / +</code>+.
+    #
+    # Inside a +<pre>+ block Textile escapes such tags and shows them, while
+    # Markdown passes the block to Redmine's HTML sanitizer, which strips them,
+    # so XML in a +<pre>+ comes out empty. Only the start of a tag is matched,
+    # because an XML tag often spans several lines.
+    PRE_MARKUP = %r{<(?!/?code\b)[/?!]?[A-Za-z][\w:.-]*}i
+
+    # Added to the Textile score for each +<pre>+ block that holds such a tag.
+    PRE_MARKUP_BLOCK_WEIGHT = 5
 
     # A line that starts with one or more +#+ followed by a space.
     #
@@ -346,6 +411,18 @@ module RedmineRenderSwitcher
     # Added to the Markdown score for each table block that has a separator row.
     MARKDOWN_TABLE_BLOCK_WEIGHT = 5
 
+    # Weight of a {TEXTILE_LINK} that sits on any table row ({TABLE_LINE}:
+    # Textile rows, Markdown rows and single rows alike): 4, the weight a link
+    # had before, instead of the 5 a link now has elsewhere ({TEXTILE_PATTERNS}).
+    #
+    # A Markdown text can start with a Textile table full of links, for example a
+    # header that another system writes in front of it. At 5 per link, a
+    # four-link table would outweigh four code fences of the Markdown text below
+    # it and send the whole text to Textile, so its code would show as markup. At
+    # 4 the two tie and the site format applies, as before. A link outside a
+    # table, which is what the weight of 5 is for, is unchanged.
+    TABLE_ROW_LINK_WEIGHT = 4
+
     class << self
       # Detects the format +text+ is written in.
       #
@@ -353,11 +430,12 @@ module RedmineRenderSwitcher
       # @param threshold [Integer] the score difference the winner must reach.
       # @return [Result] always a result, never nil.
       def detect(text, threshold:)
-        masked = mask_code_blocks(text)
+        masked, pre_markup_blocks = mask_code_blocks(text)
         context_textile, context_markdown = context_scores(masked.lines)
 
         result = build_result(
-          score(masked, TEXTILE_PATTERNS) + context_textile,
+          score(masked, TEXTILE_PATTERNS) - table_row_link_discount(masked) + context_textile +
+            (pre_markup_blocks * PRE_MARKUP_BLOCK_WEIGHT),
           score(masked, MARKDOWN_PATTERNS) + context_markdown,
           threshold
         )
@@ -367,6 +445,18 @@ module RedmineRenderSwitcher
       end
 
       private
+
+      # How much less the links on Textile table rows weigh than
+      # {TEXTILE_PATTERNS} counted them (see {TABLE_ROW_LINK_WEIGHT}).
+      #
+      # @param masked [String] the masked text, as scored.
+      # @return [Integer] the points to take off the Textile score.
+      def table_row_link_discount(masked)
+        links = masked.each_line.sum do |line|
+          TABLE_LINE.match?(line.chomp) ? line.scan(TEXTILE_LINK).size : 0
+        end
+        links * [ TEXTILE_PATTERNS.fetch(TEXTILE_LINK) - TABLE_ROW_LINK_WEIGHT, 0 ].max
+      end
 
       # Blanks out what lives inside a code block, so that a Textile snippet quoted
       # in a Markdown document (or the other way round) cannot sway the verdict.
@@ -387,18 +477,26 @@ module RedmineRenderSwitcher
       # block on whatever follows it.
       #
       # Fence lines themselves are kept, because a fence is Markdown evidence in its
-      # own right. The work happens on a copy; +text+ is left alone (FR-007).
+      # own right. Text after +</pre>+ on the line that closes a multi-line
+      # +<pre>+ block is kept too: it is ordinary prose, and in Markdown it stays
+      # inside the HTML block and is shown raw. The work happens on a copy; +text+
+      # is left alone (FR-007).
+      #
+      # While masking, it also counts the +<pre>+ blocks that hold a
+      # {PRE_MARKUP} tag, since that is evidence for Textile that the masked copy
+      # no longer shows.
       #
       # @param text [String] the original text.
-      # @return [String] a copy with code-block contents replaced by blank lines.
+      # @return [Array(String, Integer)] a copy with code-block contents replaced
+      #   by blank lines, and the number of +<pre>+ blocks holding markup.
       def mask_code_blocks(text)
         in_fence = false
-        in_pre = false
         in_indent = false
         prev_blank = false
         prev_list = false
+        pre = { open: false, lines: nil, scored: false, count: 0 }
 
-        text.lines.map do |line|
+        masked_text = text.lines.map do |line|
           fence = FENCE_LINE.match?(line)
           blank = BLANK_LINE.match?(line)
           indented = INDENTED_LINE.match?(line)
@@ -408,17 +506,15 @@ module RedmineRenderSwitcher
             if in_fence
               in_fence = false if fence
               fence ? line : "\n"
-            elsif in_pre
-              in_pre = false if PRE_CLOSE.match?(line)
-              "\n"
+            elsif pre[:open]
+              continue_pre_block(pre, line, indented)
             elsif in_indent
               "\n"
             elsif fence
               in_fence = true
               line
-            elsif PRE_OPEN.match?(line)
-              in_pre = true unless PRE_CLOSE.match?(line)
-              "\n"
+            elsif (spanless = pre_opening(line))
+              open_pre_block(pre, line, spanless, indented_block_start?(line, prev_blank, prev_list))
             elsif indented_block_start?(line, prev_blank, prev_list)
               in_indent = true
               "\n"
@@ -430,6 +526,125 @@ module RedmineRenderSwitcher
           prev_blank = blank
           masked
         end.join
+
+        # An unclosed <pre> runs to the end of the text, as it does when rendered.
+        close_pre_block(pre) if pre[:open]
+        [ masked_text, pre[:count] ]
+      end
+
+      # Tells whether +line+ opens a +<pre>+ block: it holds a {PRE_OPEN} tag that
+      # is not inside a Markdown code span.
+      #
+      # @param line [String] one line of the original text.
+      # @return [String, nil] +line+ with its code spans blanked out when it opens
+      #   a block, +nil+ otherwise.
+      def pre_opening(line)
+        return nil unless PRE_OPEN.match?(line)
+
+        spanless = outside_code_spans(line)
+        PRE_OPEN.match?(spanless) ? spanless : nil
+      end
+
+      # Starts the +<pre>+ block that +line+ opens, and ends it at once when the
+      # same line closes it.
+      #
+      # A +<pre>+ on the first line of a Markdown indented code block is not scored
+      # (yet): both formats show that block as it is written.
+      #
+      # @param pre [Hash] the running +<pre>+ state of {mask_code_blocks}.
+      # @param line [String] the opening line.
+      # @param spanless [String] +line+ with its code spans blanked out.
+      # @param indented_start [Boolean] whether +line+ starts an indented code block.
+      # @return [String] the masked line (always blank).
+      def open_pre_block(pre, line, spanless, indented_start)
+        pre[:lines] = spanless
+        pre[:scored] = !indented_start
+        if PRE_CLOSE.match?(line)
+          close_pre_block(pre)
+        else
+          pre[:open] = true
+        end
+        "\n"
+      end
+
+      # Adds +line+ to the open +<pre>+ block, and ends the block when +line+
+      # closes it.
+      #
+      # An unindented line ends a Markdown indented code block, so a +<pre>+ that
+      # opened as one is a real block from there on. A line that holds nothing but
+      # the closing tag does not count.
+      #
+      # @param pre [Hash] the running +<pre>+ state of {mask_code_blocks}.
+      # @param line [String] the next line inside the block.
+      # @param indented [Boolean] whether +line+ is an {INDENTED_LINE}.
+      # @return [String] the masked line: blank inside the block, the text after
+      #   +</pre>+ on the closing line.
+      def continue_pre_block(pre, line, indented)
+        pre[:lines] << line
+        pre[:scored] ||= !indented && !line.split(PRE_CLOSE, 2).first.to_s.strip.empty?
+        return "\n" unless PRE_CLOSE.match?(line)
+
+        close_pre_block(pre)
+        text_after_pre(line)
+      end
+
+      # Ends the +<pre>+ block and counts it when it is scored and holds a
+      # {PRE_MARKUP} tag.
+      #
+      # @param pre [Hash] the running +<pre>+ state of {mask_code_blocks}.
+      # @return [void]
+      def close_pre_block(pre)
+        pre[:open] = false
+        pre[:count] += 1 if pre[:scored] && pre_markup?(pre[:lines])
+      end
+
+      # Returns +line+ with its Markdown code spans blanked out, keeping its length.
+      #
+      # A +<pre>+ written inside a code span (+`<pre>`+) is a mention of the tag,
+      # not a block, in Markdown (Textile ignores backticks, but they are rare in a
+      # Textile text, and a code span is Markdown evidence). Read as an opening tag,
+      # it would open a block that runs to the end of the text, so the rest of the
+      # text would be masked and its tags scored as +<pre>+ markup.
+      #
+      # @param line [String] a line of the text.
+      # @return [String] the line with each code span replaced by spaces.
+      def outside_code_spans(line)
+        line.gsub(MARKDOWN_CODE_SPAN) { |span| " " * span.length }
+      end
+
+      # Tells whether the content of a +<pre>+ block holds a {PRE_MARKUP} tag.
+      #
+      # The content runs from the end of the opening tag to the closing tag, or
+      # to the end of the block when it is not closed. The opening tag's end is
+      # found with +index+ rather than a regular expression, so that a long text
+      # with many unterminated +<pre+ never costs more than one pass.
+      #
+      # @param block [String] the block as written, from its opening line on.
+      # @return [Boolean] true when the content holds a tag other than +<code>+.
+      def pre_markup?(block)
+        open = block =~ PRE_OPEN
+        return false unless open
+
+        open_end = block.index(">", open)
+        return false unless open_end
+
+        content = block[(open_end + 1)..]
+        close = content =~ PRE_CLOSE
+        content = content[0...close] if close
+        PRE_MARKUP.match?(content)
+      end
+
+      # Returns what follows +</pre>+ on the line that closes a block, ending in a
+      # newline, so the line count of the masked copy stays the same.
+      #
+      # @param line [String] the closing line.
+      # @return [String] the text after the closing tag, or a bare newline.
+      def text_after_pre(line)
+        rest = line.split(PRE_CLOSE, 2)[1].to_s
+        rest = "#{rest}\n" unless rest.end_with?("\n")
+        # A leading space keeps the rest from passing for the start of a line:
+        # +</pre>h1. Title+ is not a heading in either format.
+        rest.strip.empty? ? rest : " #{rest}"
       end
 
       # Tells whether +line+ continues what sits above it instead of starting
